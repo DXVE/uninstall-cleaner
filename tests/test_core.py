@@ -108,6 +108,69 @@ class ContainerScanTests(unittest.TestCase):
             self.assertEqual(list(scanner._findings.values()), [])
 
 
+class ProfileDirScanTests(unittest.TestCase):
+    """用户主目录下点目录的候选枚举与上报规则。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="uc_profile_")
+        self.home = Path(self.tmp.name)
+        self.env = patch.dict(os.environ, {"USERPROFILE": str(self.home)})
+        self.env.start()
+
+    def tearDown(self) -> None:
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def _scan(self, **options) -> list[Finding]:
+        scanner = Scanner(ScanOptions(**options))
+        scanner._index = _AppIndex([], [], [], [])
+        with patch.object(paths, "scan_roots", return_value=[]), patch.object(
+            paths, "drive_roots", return_value=[]
+        ):
+            scanner._scan_directories()
+        return list(scanner._findings.values())
+
+    def test_hidden_dir_without_executable_is_reported(self) -> None:
+        (self.home / ".omp" / "bin").mkdir(parents=True)
+        (self.home / ".omp" / "config.toml").write_text("x", encoding="utf-8")
+        findings = self._scan(detect_unmatched=True)
+        self.assertEqual([Path(item.location).name for item in findings], [".omp"])
+
+    def test_keyword_matches_hidden_dir(self) -> None:
+        (self.home / ".omp").mkdir()
+        findings = self._scan(keywords=["omp"])
+        self.assertEqual([Path(item.location).name for item in findings], [".omp"])
+        self.assertEqual(findings[0].risk, Risk.MEDIUM)
+
+    def test_shared_container_expands_to_app_dirs(self) -> None:
+        (self.home / ".cache" / "app-a").mkdir(parents=True)
+        (self.home / ".config" / "app-b").mkdir(parents=True)
+        (self.home / ".local" / "share" / "app-c").mkdir(parents=True)
+        names = sorted(Path(item.location).name for item in self._scan(detect_unmatched=True))
+        self.assertEqual(names, ["app-a", "app-b", "app-c"])
+
+    def test_private_dir_is_skipped(self) -> None:
+        (self.home / ".ssh").mkdir()
+        (self.home / ".ssh" / "id_ed25519").write_text("x", encoding="utf-8")
+        self.assertEqual(self._scan(detect_unmatched=True), [])
+
+    def test_local_tool_dirs_are_skipped(self) -> None:
+        (self.home / ".local" / "bin").mkdir(parents=True)
+        (self.home / ".local" / "bin" / "uv.exe").write_text("x", encoding="utf-8")
+        (self.home / ".local" / "share" / "app-c").mkdir(parents=True)
+        names = [Path(item.location).name for item in self._scan(detect_unmatched=True)]
+        self.assertEqual(names, ["app-c"])
+
+    def test_non_profile_dir_still_requires_executable(self) -> None:
+        data = self.home / "DataOnly"
+        data.mkdir()
+        (data / "cache.bin").write_text("x", encoding="utf-8")
+        scanner = Scanner(ScanOptions(detect_unmatched=True))
+        scanner._index = _AppIndex([], [], [], [])
+        scanner._consider_dir(str(data), Category.USER_DATA, 1, expand_container=False)
+        self.assertEqual(list(scanner._findings.values()), [])
+
+
 class InstallLocationTests(unittest.TestCase):
     def test_broad_install_location_is_ignored(self) -> None:
         program_files = paths.env_path("ProgramFiles")

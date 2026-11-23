@@ -53,6 +53,28 @@ SYSTEM_DIR_NAMES = {
     "$recycle.bin",
 }
 
+# 用户主目录下的凭据与密钥目录：不纳入扫描
+PROFILE_EXCLUDED_DIRS = {
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".terraform.d",
+    ".password-store",
+}
+
+# 用户主目录下由多款应用共用的点目录：不整体上报，下降到各应用子目录；值为其中需再穿过的中间层
+PROFILE_CONTAINERS = {
+    ".cache": (),
+    ".config": (),
+    ".local": ("share", "state"),
+}
+
+# 共用点目录中属于工具安装位置的子目录，不作为应用数据上报
+PROFILE_TOOL_DIRS = {"bin", "sbin", "lib", "libexec", "include", "opt", "man"}
+
 SYSTEM_REG_KEYS = {
     "microsoft",
     "windows",
@@ -173,6 +195,46 @@ def scan_roots() -> list[tuple[str, Category]]:
             continue
         seen.add(key)
         result.append((os.path.normpath(path), category))
+    return result
+
+
+def profile_hidden_dirs() -> list[str]:
+    """用户主目录下的一级隐藏目录，作为候选路径；共用点目录下降到应用子目录。"""
+    profile = env_path("USERPROFILE")
+    if not profile or not os.path.isdir(profile):
+        return []
+    try:
+        entries = list(os.scandir(profile))
+    except (OSError, PermissionError):
+        return []
+    result: list[str] = []
+    for entry in entries:
+        name = entry.name.lower()
+        if not name.startswith(".") or name in PROFILE_EXCLUDED_DIRS:
+            continue
+        namespace = PROFILE_CONTAINERS.get(name)
+        if namespace is not None:
+            result.extend(_profile_namespace(entry.path, namespace))
+            continue
+        if is_reparse(entry):
+            continue
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                result.append(entry.path)
+        except OSError:
+            continue
+    return result
+
+
+def _profile_namespace(path: str, namespace: tuple[str, ...]) -> list[str]:
+    """展开共用点目录：直接子目录为应用，名单内的中间层再下降一层。"""
+    result: list[str] = []
+    for child, _ in iter_child_dirs(path, max_depth=1):
+        name = os.path.basename(child).lower()
+        if name in namespace:
+            result.extend(_profile_namespace(child, ()))
+        elif name not in PROFILE_TOOL_DIRS:
+            result.append(child)
     return result
 
 

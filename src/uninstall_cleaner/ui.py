@@ -636,7 +636,10 @@ class App:
         cards.columnconfigure(0, weight=1, uniform="scope")
         cards.columnconfigure(1, weight=1, uniform="scope")
         ScopeCard(
-            cards, "文件与目录", "安装目录、用户数据目录中的遗留文件夹", self.var_dirs
+            cards,
+            "文件与目录",
+            "安装目录、用户数据目录与用户主目录下点目录中的遗留文件夹",
+            self.var_dirs,
         ).grid(row=0, column=0, sticky="nsew", padx=(0, s(8)), pady=(0, s(4)))
         ScopeCard(
             cards, "注册表", "软件注册表键与卸载登记信息", self.var_registry
@@ -1821,7 +1824,7 @@ class App:
         messagebox.showinfo(
             "关于",
             f"uninstall-cleaner v{__version__}\n\n"
-            "扫描安装目录、用户数据目录、注册表与启动项中的卸载残留。\n"
+            "扫描安装目录、用户数据目录、用户主目录点目录、注册表与启动项中的卸载残留。\n"
             "固定磁盘上的文件删除进入回收站；系统关闭回收站或非固定磁盘时确认后永久删除。\n"
             "注册表与服务删除前备份到所选目录。",
         )

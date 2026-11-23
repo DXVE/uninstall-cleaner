@@ -254,6 +254,12 @@ class Scanner:
             if self.cancelled:
                 return
             self._scan_dir_root(root, category)
+        for path in paths.profile_hidden_dirs():
+            if self.cancelled:
+                return
+            self._consider_dir(
+                path, Category.USER_DATA, depth=1, expand_container=False, require_executable=False
+            )
         if self.options.scan_drive_roots:
             for drive in paths.drive_roots():
                 if self.cancelled:
@@ -279,7 +285,14 @@ class Scanner:
                 continue
             self._consider_dir(entry.path, category, depth=1, expand_container=True)
 
-    def _consider_dir(self, path: str, category: Category, depth: int, expand_container: bool) -> None:
+    def _consider_dir(
+        self,
+        path: str,
+        category: Category,
+        depth: int,
+        expand_container: bool,
+        require_executable: bool = True,
+    ) -> None:
         name = os.path.basename(path.rstrip("\\/"))
         hits = self._keyword_hits(name, path)
         app = self._match_app(name, path)
@@ -299,7 +312,7 @@ class Scanner:
                 risk = Risk.MEDIUM
                 reasons.append(f"关键词命中：{'、'.join(hits)}")
         elif self.options.detect_unmatched and app is None and not guard:
-            if not paths.has_executable(path):
+            if require_executable and not paths.has_executable(path):
                 return
             risk = Risk.LOW
             reasons.append("未在已安装程序清单中找到对应项")
