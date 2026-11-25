@@ -62,50 +62,57 @@ class CommandSplitTests(unittest.TestCase):
 
 
 class ContainerScanTests(unittest.TestCase):
-    def _vendor_findings(self, layout: dict[str, str]) -> list[str]:
+    def _vendor_findings(self, layout: dict[str, str], keywords: list[str]) -> list[str]:
         with tempfile.TemporaryDirectory(prefix="uc_test_") as base:
             vendor = Path(base) / "Vendor"
             for rel, content in layout.items():
                 target = vendor / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content, encoding="utf-8")
-            scanner = Scanner(ScanOptions(detect_unmatched=True, keywords=[]))
+            scanner = Scanner(ScanOptions(keywords=keywords))
             scanner._index = _AppIndex([], [], [], [])
-            scanner._consider_dir(str(vendor), Category.INSTALL_DIR, 1, True)
+            scanner._consider_dir(str(vendor), Category.INSTALL_DIR, expand_container=True)
             return [Path(finding.location).name for finding in scanner._findings.values()]
 
     def test_vendor_with_stray_file_expands_to_child(self) -> None:
-        names = self._vendor_findings({"App/app.exe": "x", "readme.txt": "x"})
+        names = self._vendor_findings({"App/app.exe": "x", "readme.txt": "x"}, ["app"])
         self.assertEqual(names, ["App"])
 
-    def test_app_with_generic_bin_reports_parent(self) -> None:
-        names = self._vendor_findings({"bin/app.exe": "x", "readme.txt": "x"})
-        self.assertEqual(names, ["Vendor"])
+    def test_app_with_generic_bin_does_not_expand(self) -> None:
+        layout = {"bin/app.exe": "x", "readme.txt": "x"}
+        # 通用子目录不构成厂商容器，命中父名时整条上报父目录
+        self.assertEqual(self._vendor_findings(layout, ["vendor"]), ["Vendor"])
+        # 只用子目录名检索时不会把 bin 这类内部目录当成独立残留
+        self.assertEqual(self._vendor_findings(layout, ["bin"]), [])
 
     def test_vendor_with_multiple_apps_expands(self) -> None:
-        names = self._vendor_findings({"AppOne/app.exe": "x", "AppTwo/app.exe": "x"})
+        names = self._vendor_findings(
+            {"AppOne/app.exe": "x", "AppTwo/app.exe": "x"}, ["app"]
+        )
         self.assertEqual(sorted(names), ["AppOne", "AppTwo"])
 
     def test_vendor_with_top_level_exe_and_multiple_apps_expands(self) -> None:
         names = self._vendor_findings(
-            {"vendor.exe": "x", "AppOne/app.exe": "x", "AppTwo/app.exe": "x"}
+            {"vendor.exe": "x", "AppOne/app.exe": "x", "AppTwo/app.exe": "x"}, ["app"]
         )
         self.assertEqual(sorted(names), ["AppOne", "AppTwo"])
 
-    def test_vendor_with_installed_child_is_not_reported_as_whole(self) -> None:
+    def test_installed_child_is_downgraded_not_silenced(self) -> None:
         with tempfile.TemporaryDirectory(prefix="uc_test_") as base:
             vendor = Path(base) / "Vendor"
             installed = vendor / "AppOne"
             installed.mkdir(parents=True)
             (installed / "app.exe").write_text("x", encoding="utf-8")
             (vendor / "vendor.exe").write_text("x", encoding="utf-8")
-            (vendor / "readme.txt").write_text("x", encoding="utf-8")
-            scanner = Scanner(ScanOptions(detect_unmatched=True, keywords=[]))
+            scanner = Scanner(ScanOptions(keywords=["appone"]))
             scanner._index = _AppIndex(
                 [], [], [], [(paths.norm(str(installed)), InstalledApp("AppOne"))]
             )
-            scanner._consider_dir(str(vendor), Category.INSTALL_DIR, 1, True)
-            self.assertEqual(list(scanner._findings.values()), [])
+            scanner._consider_dir(str(vendor), Category.INSTALL_DIR, expand_container=True)
+            findings = list(scanner._findings.values())
+        self.assertEqual([item.name for item in findings], ["AppOne"])
+        self.assertEqual(findings[0].risk, Risk.LOW)
+        self.assertIn("存在对应已安装程序", findings[0].reasons[0])
 
 
 class KeywordScopeTests(unittest.TestCase):
@@ -137,14 +144,14 @@ class KeywordScopeTests(unittest.TestCase):
             root = Path(base) / "AppData" / "Local"
             (root / "Alpha").mkdir(parents=True)
             (root / "Beta").mkdir()
-            scanner = Scanner(ScanOptions(keywords=["users"], detect_unmatched=True))
+            scanner = Scanner(ScanOptions(keywords=["users"]))
             scanner._index = _AppIndex([], [], [], [])
             with patch.object(paths, "scan_roots", return_value=[(str(root), Category.USER_DATA)]):
                 scanner._scan_directories()
             self.assertEqual(list(scanner._findings.values()), [])
 
     def test_registry_hive_name_does_not_match_every_key(self) -> None:
-        scanner = Scanner(ScanOptions(keywords=["software"], detect_unmatched=True))
+        scanner = Scanner(ScanOptions(keywords=["software"]))
         self.assertEqual(scanner._keyword_hits("360zip", paths.strip_scan_prefix(r"HKEY_CURRENT_USER\SOFTWARE\360zip")), [])
         self.assertEqual(
             scanner._keyword_hits("Windows", paths.strip_scan_prefix(r"HKEY_CURRENT_USER\SOFTWARE\Windows")),
@@ -155,7 +162,7 @@ class KeywordScopeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="uc_kwname_") as base:
             root = Path(base)
             (root / "omp").mkdir()
-            scanner = Scanner(ScanOptions(keywords=["omp"], detect_unmatched=True))
+            scanner = Scanner(ScanOptions(keywords=["omp"]))
             scanner._index = _AppIndex([], [], [], [])
             with patch.object(paths, "scan_roots", return_value=[(str(root), Category.USER_DATA)]):
                 scanner._scan_directories()
@@ -163,7 +170,7 @@ class KeywordScopeTests(unittest.TestCase):
 
 
 class ProfileDirScanTests(unittest.TestCase):
-    """用户主目录下点目录的候选枚举与上报规则。"""
+    """用户主目录下点目录的候选枚举与关键词匹配。"""
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="uc_profile_")
@@ -184,14 +191,9 @@ class ProfileDirScanTests(unittest.TestCase):
             scanner._scan_directories()
         return list(scanner._findings.values())
 
-    def test_hidden_dir_without_executable_is_reported(self) -> None:
+    def test_keyword_matches_hidden_dir(self) -> None:
         (self.home / ".omp" / "bin").mkdir(parents=True)
         (self.home / ".omp" / "config.toml").write_text("x", encoding="utf-8")
-        findings = self._scan(detect_unmatched=True)
-        self.assertEqual([Path(item.location).name for item in findings], [".omp"])
-
-    def test_keyword_matches_hidden_dir(self) -> None:
-        (self.home / ".omp").mkdir()
         findings = self._scan(keywords=["omp"])
         self.assertEqual([Path(item.location).name for item in findings], [".omp"])
         self.assertEqual(findings[0].risk, Risk.MEDIUM)
@@ -200,29 +202,20 @@ class ProfileDirScanTests(unittest.TestCase):
         (self.home / ".cache" / "app-a").mkdir(parents=True)
         (self.home / ".config" / "app-b").mkdir(parents=True)
         (self.home / ".local" / "share" / "app-c").mkdir(parents=True)
-        names = sorted(Path(item.location).name for item in self._scan(detect_unmatched=True))
+        names = sorted(Path(item.location).name for item in self._scan(keywords=["app"]))
         self.assertEqual(names, ["app-a", "app-b", "app-c"])
 
     def test_private_dir_is_skipped(self) -> None:
         (self.home / ".ssh").mkdir()
         (self.home / ".ssh" / "id_ed25519").write_text("x", encoding="utf-8")
-        self.assertEqual(self._scan(detect_unmatched=True), [])
+        self.assertEqual(self._scan(keywords=["ssh"]), [])
 
     def test_local_tool_dirs_are_skipped(self) -> None:
         (self.home / ".local" / "bin").mkdir(parents=True)
         (self.home / ".local" / "bin" / "uv.exe").write_text("x", encoding="utf-8")
         (self.home / ".local" / "share" / "app-c").mkdir(parents=True)
-        names = [Path(item.location).name for item in self._scan(detect_unmatched=True)]
+        names = [Path(item.location).name for item in self._scan(keywords=["uv", "app"])]
         self.assertEqual(names, ["app-c"])
-
-    def test_non_profile_dir_still_requires_executable(self) -> None:
-        data = self.home / "DataOnly"
-        data.mkdir()
-        (data / "cache.bin").write_text("x", encoding="utf-8")
-        scanner = Scanner(ScanOptions(detect_unmatched=True))
-        scanner._index = _AppIndex([], [], [], [])
-        scanner._consider_dir(str(data), Category.USER_DATA, 1, expand_container=False)
-        self.assertEqual(list(scanner._findings.values()), [])
 
 
 class InstallLocationTests(unittest.TestCase):

@@ -257,9 +257,7 @@ class Scanner:
         for path in paths.profile_hidden_dirs():
             if self.cancelled:
                 return
-            self._consider_dir(
-                path, Category.USER_DATA, depth=1, expand_container=False, require_executable=False
-            )
+            self._consider_dir(path, Category.USER_DATA, expand_container=False)
         if self.options.scan_drive_roots:
             for drive in paths.drive_roots():
                 if self.cancelled:
@@ -283,43 +281,28 @@ class Scanner:
                 continue
             if drive_root and paths.skip_root_child(entry.path):
                 continue
-            self._consider_dir(entry.path, category, depth=1, expand_container=True)
+            self._consider_dir(entry.path, category, expand_container=True)
 
-    def _consider_dir(
-        self,
-        path: str,
-        category: Category,
-        depth: int,
-        expand_container: bool,
-        require_executable: bool = True,
-    ) -> None:
+    def _consider_dir(self, path: str, category: Category, expand_container: bool) -> None:
         name = os.path.basename(path.rstrip("\\/"))
         hits = self._keyword_hits(name, paths.strip_scan_prefix(path))
         app = self._match_app(name, path)
         guard = paths.protected_reason(path)
         if expand_container and not app and not hits and not guard and self._is_container(path):
-            for child, child_depth in paths.iter_child_dirs(path, max_depth=1):
-                self._consider_dir(child, category, child_depth, expand_container=False)
+            for child, _ in paths.iter_child_dirs(path, max_depth=1):
+                self._consider_dir(child, category, expand_container=False)
+            return
+        if not hits:
             return
         reasons: list[str] = []
-        risk: Risk
-        protected = bool(guard)
-        if hits:
-            if app:
-                risk = Risk.LOW
-                reasons.append(f"关键词命中（{'、'.join(hits)}），但存在对应已安装程序：{app.display_name}")
-            else:
-                risk = Risk.MEDIUM
-                reasons.append(f"关键词命中：{'、'.join(hits)}")
-        elif self.options.detect_unmatched and app is None and not guard:
-            if require_executable and not paths.has_executable(path):
-                return
+        if app:
             risk = Risk.LOW
-            reasons.append("未在已安装程序清单中找到对应项")
+            reasons.append(f"关键词命中（{'、'.join(hits)}），但存在对应已安装程序：{app.display_name}")
         else:
-            return
+            risk = Risk.MEDIUM
+            reasons.append(f"关键词命中：{'、'.join(hits)}")
+        protected = bool(guard)
         if guard:
-            protected = True
             reasons.append(f"受保护：{guard}")
         finding = Finding(
             category=category,
@@ -332,8 +315,6 @@ class Scanner:
             protected_reason=guard,
             keywords=hits,
         )
-        if self.keywords and not hits:
-            return
         self._add(finding)
         self._progress("目录", path, len(self._findings))
 
@@ -376,7 +357,6 @@ class Scanner:
     # ---------- 注册表 ----------
 
     def _scan_registry(self) -> None:
-        max_depth = 3 if self.keywords else 1
         for hive, base in registry.SOFTWARE_ROOTS:
             for name in registry.list_subkeys(hive, base):
                 if self.cancelled:
@@ -384,7 +364,7 @@ class Scanner:
                 key = name.lower()
                 if key in paths.SYSTEM_REG_KEYS:
                     continue
-                self._walk_reg_key(hive, base, name, depth=1, max_depth=max_depth)
+                self._walk_reg_key(hive, base, name, depth=1, max_depth=3)
 
     def _walk_reg_key(self, hive: Hive, base: str, name: str, depth: int, max_depth: int) -> None:
         if self.cancelled:
@@ -395,42 +375,34 @@ class Scanner:
         if any(full_lower == parent or full_lower.startswith(parent + "\\") for parent in self._reported_reg_keys):
             return
         hits = self._keyword_hits(name, paths.strip_scan_prefix(full))
+        if not hits:
+            return
         app = self._match_app(name)
         guard = name.lower() in paths.SYSTEM_REG_KEYS or bool(GUID_RE.match(name))
-        reasons: list[str] = []
-        risk: Risk
-        include = False
-        if hits:
-            include = True
-            if app:
-                risk = Risk.LOW
-                reasons.append(f"关键词命中（{'、'.join(hits)}），但存在对应已安装程序：{app.display_name}")
-            else:
-                risk = Risk.MEDIUM
-                reasons.append(f"关键词命中：{'、'.join(hits)}")
-        elif not self.keywords and depth <= 1 and self.options.detect_unmatched and app is None and not guard:
-            include = True
+        if app:
             risk = Risk.LOW
-            reasons.append("未在已安装程序清单中找到对应软件")
-        if include:
-            if guard:
-                reasons.append("受保护：系统或厂商共用注册表键")
-            finding = Finding(
-                category=Category.REGISTRY,
-                name=name,
-                location=full,
-                risk=risk,
-                action=ActionKind.DELETE_REG_KEY,
-                reasons=reasons,
-                protected=guard,
-                protected_reason="系统或厂商共用注册表键" if guard else "",
-                keywords=hits,
-                hive=hive,
-                reg_path=sub_path,
-            )
-            self._add(finding)
-            self._reported_reg_keys.append(full.lower())
-            self._progress("注册表", full, len(self._findings))
+            reasons = [f"关键词命中（{'、'.join(hits)}），但存在对应已安装程序：{app.display_name}"]
+        else:
+            risk = Risk.MEDIUM
+            reasons = [f"关键词命中：{'、'.join(hits)}"]
+        if guard:
+            reasons.append("受保护：系统或厂商共用注册表键")
+        finding = Finding(
+            category=Category.REGISTRY,
+            name=name,
+            location=full,
+            risk=risk,
+            action=ActionKind.DELETE_REG_KEY,
+            reasons=reasons,
+            protected=guard,
+            protected_reason="系统或厂商共用注册表键" if guard else "",
+            keywords=hits,
+            hive=hive,
+            reg_path=sub_path,
+        )
+        self._add(finding)
+        self._reported_reg_keys.append(full.lower())
+        self._progress("注册表", full, len(self._findings))
         if depth < max_depth and not guard:
             for child in registry.list_subkeys(hive, sub_path):
                 if child.lower() in paths.SYSTEM_REG_KEYS:

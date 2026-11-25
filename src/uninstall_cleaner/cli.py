@@ -15,9 +15,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="uninstall-cleaner", description="卸载残留检测（命令行模式）")
     parser.add_argument("--version", "-V", action="version", version=f"%(prog)s v{__version__}")
     parser.add_argument("--cli", action="store_true", help="启用命令行模式")
-    parser.add_argument("--keyword", "-k", default="", help="关键词，多个用逗号分隔")
+    parser.add_argument("--keyword", "-k", required=True, help="关键词，多个用逗号分隔")
     parser.add_argument("--json", action="store_true", help="输出 JSON")
-    parser.add_argument("--no-unmatched", action="store_true", help="关闭已安装程序对比")
     parser.add_argument("--no-orphan", action="store_true", help="关闭孤儿卸载项检测")
     parser.add_argument("--no-startup", action="store_true", help="关闭启动项/服务/任务/快捷方式检测")
     parser.add_argument("--drive-roots", action="store_true", help="额外扫描磁盘根目录一级目录")
@@ -45,10 +44,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     keywords = [item.strip() for item in args.keyword.replace("，", ",").split(",") if item.strip()]
+    if not keywords:
+        parser.error("关键词不能为空")
     options = ScanOptions(
         keywords=keywords,
         detect_orphan=not args.no_orphan,
-        detect_unmatched=not args.no_unmatched,
         scan_startup=not args.no_startup,
         scan_drive_roots=args.drive_roots,
     )

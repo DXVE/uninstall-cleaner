@@ -58,7 +58,6 @@ class ScanOptions:
     scan_registry: bool = True
     scan_startup: bool = True
     detect_orphan: bool = True
-    detect_unmatched: bool = True
     scan_drive_roots: bool = False
 
 

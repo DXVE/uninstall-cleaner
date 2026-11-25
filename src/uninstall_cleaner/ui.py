@@ -273,7 +273,6 @@ class App:
         self._tip_font = tkfont.Font(font=FONT)
 
         self.keyword_var = tk.StringVar()
-        self.mode_var = tk.StringVar(value="关键词")
         self.var_dirs = tk.BooleanVar(value=True)
         self.var_registry = tk.BooleanVar(value=True)
         self.var_startup = tk.BooleanVar(value=True)
@@ -281,7 +280,7 @@ class App:
         self.cat_var = tk.StringVar(value="全部")
         self.risk_var = tk.StringVar(value="全部")
         self.filter_var = tk.StringVar()
-        self.status_var = tk.StringVar(value="就绪：在首页输入关键词或直接开始扫描")
+        self.status_var = tk.StringVar(value="就绪：在首页输入关键词后开始扫描")
 
         self._build_style()
         self._build_header()
@@ -595,20 +594,8 @@ class App:
             foreground=MUTED,
         ).pack(anchor="w", pady=(s(4), s(12)))
 
-        tk.Label(inner, text="查找方式", font=FONT_BOLD, background=CARD, foreground=TEXT).pack(anchor="w")
-        mode_row = tk.Frame(inner, background=CARD)
-        mode_row.pack(anchor="w", pady=(s(4), s(2)))
-        for index, (label, value) in enumerate((("按关键词查找", "关键词"), ("不在程序列表中", "不在程序列表"))):
-            Segment(
-                mode_row,
-                text=label,
-                variable=self.mode_var,
-                value=value,
-                command=self._on_mode_change,
-            ).pack(side="left", padx=(0 if index == 0 else s(6), 0))
-
         tk.Label(inner, text="关键词", font=FONT_BOLD, background=CARD, foreground=TEXT).pack(
-            anchor="w", pady=(s(6), 0)
+            anchor="w", pady=(s(10), 0)
         )
         self.keyword_entry = ttk.Entry(
             inner,
@@ -617,16 +604,15 @@ class App:
             font=("Microsoft YaHei UI", 11),
         )
         self.keyword_entry.pack(fill="x", pady=(s(4), s(4)))
-        self.keyword_hint = tk.Label(
+        tk.Label(
             inner,
-            text="",
+            text="多个关键词用中英文逗号分隔，不区分大小写；至少填写一个。",
             font=FONT_SMALL,
             background=CARD,
             foreground=MUTED,
             justify="left",
             wraplength=s(600),
-        )
-        self.keyword_hint.pack(anchor="w")
+        ).pack(anchor="w")
 
         tk.Label(inner, text="检测范围", font=FONT_BOLD, background=CARD, foreground=TEXT).pack(
             anchor="w", pady=(s(12), s(4))
@@ -660,7 +646,6 @@ class App:
         self.home_error = tk.Label(
             self.home_error_box, text="", font=FONT_SMALL, background=CARD, foreground=DANGER
         )
-        self._on_mode_change()
 
         actions = tk.Frame(inner, background=CARD)
         actions.pack(fill="x", pady=(s(10), 0))
@@ -1056,18 +1041,6 @@ class App:
 
     # ---------- 扫描 ----------
 
-    def _on_mode_change(self) -> None:
-        keyword_mode = self.mode_var.get() == "关键词"
-        self.keyword_entry.configure(state="normal" if keyword_mode else "disabled")
-        if keyword_mode:
-            self.keyword_hint.configure(text="多个关键词用中英文逗号分隔，不区分大小写；至少填写一个。")
-        else:
-            self.keyword_hint.configure(
-                text="不使用关键词，找出不在已安装程序列表中的目录与注册表键；这些项目可能是卸载残留，均为低风险，需要人工确认。"
-            )
-        self.home_card.configure(highlightbackground=BORDER, highlightcolor=BORDER)
-        self._set_home_error()
-
     def _set_home_error(self, text: str = "") -> None:
         self.home_error.configure(text=text)
         if text:
@@ -1081,6 +1054,16 @@ class App:
     def _start_scan(self) -> None:
         if self.scanner is not None or self.removing:
             return
+        keywords = [
+            item.strip() for item in re.split(r"[,，]", self.keyword_var.get()) if item.strip()
+        ]
+        if not keywords:
+            self._show_home()
+            self.home_card.configure(highlightbackground=DANGER, highlightcolor=DANGER)
+            self._set_home_error("请输入关键词")
+            self.status_var.set("请输入关键词")
+            self.keyword_entry.focus_set()
+            return
         if not self._scope_selected():
             self._show_home()
             self.home_card.configure(highlightbackground=DANGER, highlightcolor=DANGER)
@@ -1090,26 +1073,12 @@ class App:
         self.home_card.configure(highlightbackground=BORDER, highlightcolor=BORDER)
         self._set_home_error()
 
-        keyword_mode = self.mode_var.get() == "关键词"
-        keywords = (
-            [item.strip() for item in re.split(r"[,，]", self.keyword_var.get()) if item.strip()]
-            if keyword_mode
-            else []
-        )
-        if keyword_mode and not keywords:
-            self._show_home()
-            self.home_card.configure(highlightbackground=DANGER, highlightcolor=DANGER)
-            self._set_home_error("请输入关键词，或切换到“不在程序列表中”")
-            self.status_var.set("请输入关键词，或切换到“不在程序列表中”")
-            self.keyword_entry.focus_set()
-            return
         options = ScanOptions(
             keywords=keywords,
             scan_dirs=self.var_dirs.get(),
             scan_registry=self.var_registry.get(),
             scan_startup=self.var_startup.get(),
             detect_orphan=self.var_registry.get(),
-            detect_unmatched=not keyword_mode,
             scan_drive_roots=self.var_drive.get(),
         )
         self.findings = []
@@ -1126,7 +1095,7 @@ class App:
         self.scanner = Scanner(options, progress=self._on_progress, log=self._on_log)
         self._show_results()
         self.status_var.set("正在扫描…")
-        self._log("开始扫描" + (f"，关键词：{'、'.join(keywords)}" if keywords else "，未设置关键词"))
+        self._log(f"开始扫描，关键词：{'、'.join(keywords)}")
         threading.Thread(target=self._scan_worker, args=(self.scanner,), daemon=True).start()
 
     def _scan_worker(self, scanner: Scanner) -> None:
@@ -1301,7 +1270,7 @@ class App:
         if self.scanner is not None:
             self._show_scan_overlay()
         elif not self.findings:
-            self._show_empty("还没有扫描结果", "返回首页输入关键词后开始扫描")
+            self._show_empty("还没有扫描结果", "返回首页开始扫描")
         elif not visible:
             self._show_empty("没有匹配项", "调整风险、类别或搜索条件后再试")
         else:
