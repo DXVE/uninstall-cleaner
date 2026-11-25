@@ -7,7 +7,7 @@ import sys
 import threading
 from pathlib import Path
 
-from .models import Category
+from .models import Category, Hive
 
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
@@ -139,6 +139,42 @@ def is_under(path: str, parent: str) -> bool:
     p = norm(path)
     base = norm(parent)
     return p == base or p.startswith(base + os.sep)
+
+
+def strip_scan_prefix(text: str) -> str:
+    """去掉路径开头的扫描根，保留用户真正搜索的那一段。
+
+    扫描根自身（Users、SOFTWARE、AppData）不属于任何软件，参与关键词比对会命中整片结果。
+    """
+    if not text:
+        return ""
+    lowered = text.lower()
+    for prefix in _known_prefixes():
+        if lowered.startswith(prefix):
+            return text[len(prefix) :].lstrip("\\/")
+    return text
+
+
+def _known_prefixes() -> list[str]:
+    """全部扫描根与注册表前缀，按长度降序，保证更具体的前缀优先匹配。"""
+    prefixes = [path for path, _ in scan_roots()]
+    profile = env_path("USERPROFILE")
+    if profile:
+        prefixes.append(profile)
+    prefixes.extend(_registry_prefixes())
+    unique = {prefix.lower().rstrip("\\/") for prefix in prefixes if prefix}
+    return sorted(unique, key=len, reverse=True)
+
+
+def _registry_prefixes() -> list[str]:
+    from . import registry
+
+    prefixes = [
+        f"{hive.value}\\{base}"
+        for hive, base in registry.SOFTWARE_ROOTS + registry.UNINSTALL_KEYS + registry.RUN_KEYS
+    ]
+    prefixes.append(f"{Hive.HKLM.value}\\{registry.SERVICES_KEY}")
+    return prefixes
 
 
 def protected_reason(path: str) -> str:

@@ -294,7 +294,7 @@ class Scanner:
         require_executable: bool = True,
     ) -> None:
         name = os.path.basename(path.rstrip("\\/"))
-        hits = self._keyword_hits(name, path)
+        hits = self._keyword_hits(name, paths.strip_scan_prefix(path))
         app = self._match_app(name, path)
         guard = paths.protected_reason(path)
         if expand_container and not app and not hits and not guard and self._is_container(path):
@@ -394,7 +394,7 @@ class Scanner:
         full_lower = full.lower()
         if any(full_lower == parent or full_lower.startswith(parent + "\\") for parent in self._reported_reg_keys):
             return
-        hits = self._keyword_hits(name, full)
+        hits = self._keyword_hits(name, paths.strip_scan_prefix(full))
         app = self._match_app(name)
         guard = name.lower() in paths.SYSTEM_REG_KEYS or bool(GUID_RE.match(name))
         reasons: list[str] = []

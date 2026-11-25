@@ -108,6 +108,60 @@ class ContainerScanTests(unittest.TestCase):
             self.assertEqual(list(scanner._findings.values()), [])
 
 
+class KeywordScopeTests(unittest.TestCase):
+    """关键词只比对扫描根之后的部分，避免扫描根名称污染结果。"""
+
+    def test_scan_root_prefix_is_stripped_from_filesystem_path(self) -> None:
+        local = paths.env_path("LOCALAPPDATA")
+        if not local:
+            self.skipTest("LOCALAPPDATA is not set")
+        path = os.path.join(local, "Programs", "magpie")
+        # 更具体的根优先匹配，扫描范围是 %LOCALAPPDATA%\Programs 时只剩应用名
+        self.assertEqual(paths.strip_scan_prefix(path), "magpie")
+
+    def test_scan_root_prefix_is_stripped_from_registry_path(self) -> None:
+        self.assertEqual(
+            paths.strip_scan_prefix(r"HKEY_CURRENT_USER\SOFTWARE\360zip"),
+            "360zip",
+        )
+        self.assertEqual(
+            paths.strip_scan_prefix(r"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\360Safe"),
+            "360Safe",
+        )
+
+    def test_path_outside_any_root_is_unchanged(self) -> None:
+        self.assertEqual(paths.strip_scan_prefix(r"Q:\Elsewhere\Thing"), r"Q:\Elsewhere\Thing")
+
+    def test_user_name_does_not_match_every_directory(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="uc_kwscope_") as base:
+            root = Path(base) / "AppData" / "Local"
+            (root / "Alpha").mkdir(parents=True)
+            (root / "Beta").mkdir()
+            scanner = Scanner(ScanOptions(keywords=["users"], detect_unmatched=True))
+            scanner._index = _AppIndex([], [], [], [])
+            with patch.object(paths, "scan_roots", return_value=[(str(root), Category.USER_DATA)]):
+                scanner._scan_directories()
+            self.assertEqual(list(scanner._findings.values()), [])
+
+    def test_registry_hive_name_does_not_match_every_key(self) -> None:
+        scanner = Scanner(ScanOptions(keywords=["software"], detect_unmatched=True))
+        self.assertEqual(scanner._keyword_hits("360zip", paths.strip_scan_prefix(r"HKEY_CURRENT_USER\SOFTWARE\360zip")), [])
+        self.assertEqual(
+            scanner._keyword_hits("Windows", paths.strip_scan_prefix(r"HKEY_CURRENT_USER\SOFTWARE\Windows")),
+            [],
+        )
+
+    def test_directory_name_still_matches(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="uc_kwname_") as base:
+            root = Path(base)
+            (root / "omp").mkdir()
+            scanner = Scanner(ScanOptions(keywords=["omp"], detect_unmatched=True))
+            scanner._index = _AppIndex([], [], [], [])
+            with patch.object(paths, "scan_roots", return_value=[(str(root), Category.USER_DATA)]):
+                scanner._scan_directories()
+            self.assertEqual([item.name for item in scanner._findings.values()], ["omp"])
+
+
 class ProfileDirScanTests(unittest.TestCase):
     """用户主目录下点目录的候选枚举与上报规则。"""
 
