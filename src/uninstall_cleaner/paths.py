@@ -53,7 +53,7 @@ SYSTEM_DIR_NAMES = {
     "$recycle.bin",
 }
 
-# 用户主目录下的凭据与密钥目录：不纳入扫描
+# 凭据与密钥目录名：任何扫描位置下都不上报，也不能删除
 PROFILE_EXCLUDED_DIRS = {
     ".ssh",
     ".gnupg",
@@ -63,6 +63,12 @@ PROFILE_EXCLUDED_DIRS = {
     ".docker",
     ".terraform.d",
     ".password-store",
+}
+
+# 系统目录下的凭据位置：名称不带点，单独按路径收集
+CREDENTIAL_DIRS = {
+    r"\programdata\ssh",
+    r"\programdata\ssh\logs",
 }
 
 # 用户主目录下由多款应用共用的点目录：不整体上报，下降到各应用子目录；值为其中需再穿过的中间层
@@ -88,6 +94,7 @@ SYSTEM_REG_KEYS = {
     "amd",
     "realtek",
     "wow6432node",
+    "openssh",
 }
 
 
@@ -177,6 +184,28 @@ def _registry_prefixes() -> list[str]:
     return prefixes
 
 
+def is_user_profile(path: str) -> bool:
+    """判断目录是否为 Windows 用户配置目录：含 NTUSER.DAT 即认定。"""
+    if not path or not os.path.isdir(path):
+        return False
+    try:
+        return os.path.isfile(os.path.join(path, "NTUSER.DAT"))
+    except (OSError, ValueError):
+        return False
+
+
+def is_private_dir(path: str) -> bool:
+    """凭据与密钥目录：不扫描、不上报、不可删除。"""
+    if not path:
+        return False
+    p = norm(path).rstrip("\\/")
+    for tail in CREDENTIAL_DIRS:
+        if p.endswith(tail):
+            return True
+    name = os.path.basename(p).lower()
+    return name in PROFILE_EXCLUDED_DIRS
+
+
 def protected_reason(path: str) -> str:
     raw = (path or "").strip().strip('"')
     if not raw:
@@ -185,6 +214,11 @@ def protected_reason(path: str) -> str:
     drive, tail = os.path.splitdrive(p)
     if tail in ("", os.sep):
         return "磁盘根目录不可删除"
+
+    if is_private_dir(p):
+        return "凭据与密钥目录不可删除"
+    if is_user_profile(p):
+        return "用户配置目录不可删除"
 
     tool = norm(tool_dir())
     if p == tool or is_under(p, tool):

@@ -9,7 +9,7 @@ import re
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import paths, registry
 from .models import (
@@ -63,6 +63,14 @@ class _AppIndex:
     names: list[tuple[str, InstalledApp]]
     publishers: list[tuple[str, InstalledApp]]
     locations: list[tuple[str, InstalledApp]]
+    # 仍在使用中的厂商：注册表厂商键下仍有程序在装，其数据目录不整体上报
+    live_vendors: dict[str, InstalledApp] = field(default_factory=dict)
+    # 系统仍在引用的目录（PATH 与 MSI 组件登记）：不作为可删残留
+    references: list[str] = field(default_factory=list)
+    # 主程序文件名：仅用于匹配点目录（.vscode 对应 Code.exe）
+    stems: list[tuple[str, InstalledApp]] = field(default_factory=list)
+    # PATH 目录中可执行的命令名：其同名数据目录属于在用工具（npm 全局包等）
+    commands: set[str] = field(default_factory=set)
 
 
 def _broad_install_location(location: str, roots: set[str]) -> bool:
@@ -147,16 +155,141 @@ class Scanner:
         )
         for app in apps:
             name = normalize_name(app.display_name)
-            if len(name) >= 3:
+            if len(name) >= 2:
                 names.append((name, app))
             publisher = normalize_name(app.publisher)
             if len(publisher) >= 3:
                 publishers.append((publisher, app))
-            if app.install_location:
-                location = paths.norm(app.install_location).rstrip("\\/")
-                if not _broad_install_location(location, broad_roots):
-                    locations.append((location, app))
-        return _AppIndex(apps, names, publishers, locations)
+            for location in self._app_locations(app):
+                if _broad_install_location(location, broad_roots):
+                    continue
+                locations.append((location, app))
+                alias = normalize_name(os.path.basename(location))
+                if len(alias) >= 4 and alias not in GENERIC_CHILD_DIRS:
+                    names.append((alias, app))
+        locations.extend(self._msi_locations(apps, broad_roots))
+        references = registry.msi_folders() + registry.path_entries()
+        return _AppIndex(
+            apps,
+            names,
+            publishers,
+            locations,
+            self._live_vendors(apps),
+            references,
+            self._app_stems(apps),
+            self._path_commands(references),
+        )
+
+    @staticmethod
+    def _path_commands(references: list[str]) -> set[str]:
+        """PATH 目录中的命令名：其同名数据目录属于在用工具。"""
+        commands: set[str] = set()
+        for ref in references:
+            try:
+                entries = list(os.scandir(ref))
+            except (OSError, PermissionError):
+                continue
+            for entry in entries:
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                stem = normalize_name(os.path.splitext(entry.name)[0])
+                if len(stem) >= 3:
+                    commands.add(stem)
+        return commands
+    @staticmethod
+    def _app_stems(apps: list[InstalledApp]) -> list[tuple[str, InstalledApp]]:
+        """主程序文件名：仅用于点目录归属（`.vscode` 对应 Code.exe）。"""
+        skip = (
+            "unins",
+            "uninstall",
+            "setup",
+            "install",
+            "msiexec",
+            "update",
+            "updater",
+            "crash",
+            "helper",
+        )
+        stems: list[tuple[str, InstalledApp]] = []
+        for app in apps:
+            target, _ = registry.resolve_command(app.display_icon)
+            if not target:
+                continue
+            normalized = normalize_name(os.path.splitext(os.path.basename(target))[0])
+            if len(normalized) < 4 or normalized in GENERIC_CHILD_DIRS:
+                continue
+            if any(word in normalized for word in skip):
+                continue
+            stems.append((normalized, app))
+        return stems
+
+    @staticmethod
+    def _msi_locations(
+        apps: list[InstalledApp], broad_roots: set[str]
+    ) -> list[tuple[str, InstalledApp]]:
+        """MSI 安装目录登记表：为未登记 InstallLocation 的程序补出安装位置。
+
+        登记表按组件逐级记录目录，只取能对上已安装程序名的顶层目录。
+        """
+        registered = registry.msi_folders()
+        if not registered:
+            return []
+        result: list[tuple[str, InstalledApp]] = []
+        # 安装目录名与显示名常带不同分隔符（Node.js 与 nodejs），比对时忽略分隔符
+        by_name = {
+            normalize_name(app.display_name).replace(" ", ""): app
+            for app in apps
+            if len(normalize_name(app.display_name)) >= 3
+        }
+        for folder in registered:
+            name = normalize_name(os.path.basename(folder)).replace(" ", "")
+            app = by_name.get(name)
+            if app is None or _broad_install_location(folder, broad_roots):
+                continue
+            result.append((folder, app))
+        return result
+
+    @staticmethod
+    def _live_vendors(apps: list[InstalledApp]) -> dict[str, InstalledApp]:
+        """注册表厂商键下仍有已安装程序的厂商名：该厂商的数据目录不整体上报。
+
+        微信的数据目录名为 xwechat、QQ 的为 QQNT，与安装目录不同名，只能靠厂商键归属。
+        """
+        names = {normalize_name(app.display_name) for app in apps}
+        vendors: dict[str, InstalledApp] = {}
+        for hive, base in registry.SOFTWARE_ROOTS:
+            for vendor in registry.list_subkeys(hive, base):
+                key = normalize_name(vendor)
+                if not key or key in vendors or vendor.lower() in paths.SYSTEM_REG_KEYS:
+                    continue
+                for child in registry.list_subkeys(hive, f"{base}\\{vendor}"):
+                    if normalize_name(child) in names:
+                        vendors[key] = InstalledApp(vendor)
+                        break
+        return vendors
+
+    @staticmethod
+    def _app_locations(app: InstalledApp) -> list[str]:
+        """归属判定用的安装目录：InstallLocation，以及卸载命令与图标所在目录。
+
+        未登记 InstallLocation 的程序（如 QQ）只能靠卸载命令与图标路径定位。
+        """
+        candidates = [app.install_location]
+        for command in (app.uninstall_string, app.display_icon):
+            target, _ = registry.resolve_command(command)
+            if target and os.path.isabs(target):
+                candidates.append(os.path.dirname(target))
+        result: list[str] = []
+        for candidate in candidates:
+            if not candidate:
+                continue
+            location = paths.norm(candidate).rstrip("\\/")
+            if location and location not in result:
+                result.append(location)
+        return result
 
     def _match_app(self, name: str, path: str = "") -> InstalledApp | None:
         candidate = normalize_name(name)
@@ -165,7 +298,7 @@ class Scanner:
             for location, app in self._index.locations:
                 if normalized_path == location or normalized_path.startswith(location + os.sep):
                     return app
-        if len(candidate) >= 3:
+        if len(candidate) >= 2:
             for app_name, app in self._index.names:
                 if candidate == app_name:
                     return app
@@ -174,7 +307,19 @@ class Scanner:
             for publisher, app in self._index.publishers:
                 if candidate == publisher or (len(candidate) >= 4 and candidate in publisher):
                     return app
+        if name.startswith("."):
+            # 点目录常以主程序名命名（.vscode 对应 Code.exe）；宁可漏报也不误删
+            stripped = candidate.replace(" ", "")
+            for stem, app in self._index.stems:
+                if stem in stripped:
+                    return app
         return None
+
+    def _is_live_command(self, name: str) -> bool:
+        """该名称是否为 PATH 上仍可执行的命令：其同名数据目录属于在用工具。"""
+        if not self._index.commands:
+            return False
+        return normalize_name(name).replace(" ", "") in self._index.commands
 
     def _keyword_hits(self, *texts: str) -> list[str]:
         if not self.keywords:
@@ -283,25 +428,52 @@ class Scanner:
                 continue
             self._consider_dir(entry.path, category, expand_container=True)
 
-    def _consider_dir(self, path: str, category: Category, expand_container: bool) -> None:
+    def _consider_dir(self, path: str, category: Category, expand_container: bool) -> bool:
+        """判定单个目录，返回是否已上报。"""
+        if paths.is_private_dir(path):
+            return False
         name = os.path.basename(path.rstrip("\\/"))
         hits = self._keyword_hits(name, paths.strip_scan_prefix(path))
         app = self._match_app(name, path)
         guard = paths.protected_reason(path)
-        if expand_container and not app and not hits and not guard and self._is_container(path):
+        container = expand_container and app is None and not guard and self._is_container(path)
+        owner = None if (app or guard) else self._owner_under(path)
+        if container or (owner is not None and expand_container):
+            # 容器或含已安装程序子目录的目录只按子目录判定，整条上报会卷入在用软件
+            reported = False
             for child, _ in paths.iter_child_dirs(path, max_depth=1):
-                self._consider_dir(child, category, expand_container=False)
-            return
+                reported = self._consider_dir(child, category, expand_container=False) or reported
+            if reported:
+                return True
+            if container:
+                return False
         if not hits:
-            return
+            return False
         reasons: list[str] = []
         if app:
             risk = Risk.LOW
             reasons.append(f"关键词命中（{'、'.join(hits)}），但存在对应已安装程序：{app.display_name}")
+            guard = guard or f"属于已安装程序：{app.display_name}"
+        elif owner is not None:
+            risk = Risk.LOW
+            reasons.append(f"关键词命中：{'、'.join(hits)}")
+            guard = guard or f"目录内含已安装程序：{owner.display_name}"
+        elif self._live_vendor_of(path) is not None:
+            vendor = self._live_vendor_of(path)
+            risk = Risk.LOW
+            reasons.append(f"关键词命中：{'、'.join(hits)}")
+            guard = guard or f"该厂商仍有已安装程序：{vendor.display_name}"
+        elif self._is_live_command(name):
+            risk = Risk.LOW
+            reasons.append(f"关键词命中：{'、'.join(hits)}")
+            guard = guard or "系统 PATH 中仍有该命令，属于在用工具"
+        elif self._referenced_by_system(path):
+            risk = Risk.LOW
+            reasons.append(f"关键词命中：{'、'.join(hits)}")
+            guard = guard or "系统 PATH 或 MSI 组件仍在引用该目录"
         else:
             risk = Risk.MEDIUM
             reasons.append(f"关键词命中：{'、'.join(hits)}")
-        protected = bool(guard)
         if guard:
             reasons.append(f"受保护：{guard}")
         finding = Finding(
@@ -311,12 +483,71 @@ class Scanner:
             risk=risk,
             action=ActionKind.RECYCLE_FILE,
             reasons=reasons,
-            protected=protected,
+            protected=bool(guard),
             protected_reason=guard,
             keywords=hits,
         )
         self._add(finding)
         self._progress("目录", path, len(self._findings))
+        return True
+
+    def _owner_under(self, path: str) -> InstalledApp | None:
+        """返回该目录内已安装程序的归属：子目录的安装位置，或与子目录同名的程序。"""
+        candidate = paths.norm(path).rstrip("\\/")
+        if not candidate:
+            return None
+        prefix = candidate + os.sep
+        for location, app in self._index.locations:
+            if location.startswith(prefix):
+                return app
+        try:
+            entries = list(os.scandir(candidate))
+        except (OSError, PermissionError):
+            return None
+        for entry in entries:
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            owner = self._match_app(entry.name, entry.path)
+            if owner is not None:
+                return owner
+        return None
+
+    def _referenced_by_system(self, path: str) -> bool:
+        """该目录是系统仍在引用的位置本身、其祖先或其子目录。
+
+        PATH 条目与 MSI 组件登记都算引用：删除引用所在的目录或其中内容都会破坏在用工具链。
+        """
+        if not self._index.references:
+            return False
+        candidate = paths.norm(path).rstrip("\\/")
+        if not candidate:
+            return False
+        prefix = candidate + os.sep
+        for ref in self._index.references:
+            if ref == candidate or ref.startswith(prefix) or candidate.startswith(ref + os.sep):
+                return True
+        return False
+
+    def _live_vendor_of(self, path: str) -> InstalledApp | None:
+        """该目录是否处于一个仍在使用中的厂商目录下。
+
+        微信的数据目录名为 xwechat、QQ 的为 QQNT，与安装目录不同名；
+        厂商键下仍有程序在装时，其数据目录整体删除会破坏在用配置。
+        """
+        if not self._index.live_vendors:
+            return None
+        candidate = paths.norm(path).rstrip("\\/")
+        if not candidate:
+            return None
+        parts = [part for part in candidate.split(os.sep) if part]
+        for part in parts:
+            vendor = self._index.live_vendors.get(normalize_name(part))
+            if vendor is not None:
+                return vendor
+        return None
 
     def _is_container(self, path: str) -> bool:
         """判断目录是否为厂商容器：容器展开到子目录，应用目录整条上报。"""
@@ -375,39 +606,46 @@ class Scanner:
         if any(full_lower == parent or full_lower.startswith(parent + "\\") for parent in self._reported_reg_keys):
             return
         hits = self._keyword_hits(name, paths.strip_scan_prefix(full))
-        if not hits:
-            return
         app = self._match_app(name)
         guard = name.lower() in paths.SYSTEM_REG_KEYS or bool(GUID_RE.match(name))
-        if app:
-            risk = Risk.LOW
-            reasons = [f"关键词命中（{'、'.join(hits)}），但存在对应已安装程序：{app.display_name}"]
-        else:
-            risk = Risk.MEDIUM
+        if app is not None:
+            # 该键属于已安装程序：其子树都不作为残留
+            return
+        if hits and not guard and self._key_has_owner(hive, sub_path):
+            # 子键属于已安装程序：不整体上报，避免连带删除在用软件的配置
+            hits = []
+        if hits:
             reasons = [f"关键词命中：{'、'.join(hits)}"]
-        if guard:
-            reasons.append("受保护：系统或厂商共用注册表键")
-        finding = Finding(
-            category=Category.REGISTRY,
-            name=name,
-            location=full,
-            risk=risk,
-            action=ActionKind.DELETE_REG_KEY,
-            reasons=reasons,
-            protected=guard,
-            protected_reason="系统或厂商共用注册表键" if guard else "",
-            keywords=hits,
-            hive=hive,
-            reg_path=sub_path,
-        )
-        self._add(finding)
-        self._reported_reg_keys.append(full.lower())
-        self._progress("注册表", full, len(self._findings))
+            if guard:
+                reasons.append("受保护：系统或厂商共用注册表键")
+            finding = Finding(
+                category=Category.REGISTRY,
+                name=name,
+                location=full,
+                risk=Risk.MEDIUM,
+                action=ActionKind.DELETE_REG_KEY,
+                reasons=reasons,
+                protected=guard,
+                protected_reason="系统或厂商共用注册表键" if guard else "",
+                keywords=hits,
+                hive=hive,
+                reg_path=sub_path,
+            )
+            self._add(finding)
+            self._reported_reg_keys.append(full.lower())
+            self._progress("注册表", full, len(self._findings))
         if depth < max_depth and not guard:
             for child in registry.list_subkeys(hive, sub_path):
                 if child.lower() in paths.SYSTEM_REG_KEYS:
                     continue
                 self._walk_reg_key(hive, sub_path, child, depth + 1, max_depth)
+
+    def _key_has_owner(self, hive: Hive, sub_path: str) -> bool:
+        """判断该键的直接子键是否有对应的已安装程序。"""
+        for child in registry.list_subkeys(hive, sub_path):
+            if self._match_app(child) is not None:
+                return True
+        return False
 
     # ---------- 启动项 / 服务 / 任务 / 快捷方式 ----------
 

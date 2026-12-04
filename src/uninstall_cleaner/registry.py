@@ -38,6 +38,7 @@ RUN_KEYS = [
 ]
 
 SERVICES_KEY = r"SYSTEM\CurrentControlSet\Services"
+MSI_FOLDERS_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\Folders"
 SOFTWARE_ROOTS = [
     (Hive.HKLM, r"SOFTWARE"),
     (Hive.HKCU, r"SOFTWARE"),
@@ -193,6 +194,35 @@ class ServiceEntry:
     display_name: str
     image_path: str
     service_type: int
+
+
+def msi_folders() -> list[str]:
+    """MSI 组件登记的安装目录，用于识别未登记 InstallLocation 的程序安装位置。"""
+    values = read_values(Hive.HKLM, MSI_FOLDERS_KEY)
+    result: list[str] = []
+    for raw in values:
+        normalized = os.path.normcase(os.path.abspath(os.path.expandvars(raw))).rstrip("\\/")
+        if normalized:
+            result.append(normalized)
+    return result
+
+
+def path_entries() -> list[str]:
+    """系统与用户 PATH 中的目录：仍被工具链引用的位置不按残留处理。"""
+    entries: list[str] = []
+    for hive, key in (
+        (Hive.HKLM, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        (Hive.HKCU, r"Environment"),
+    ):
+        raw = read_values(hive, key).get("Path") or ""
+        for part in raw.split(";"):
+            part = part.strip().strip('"')
+            if not part or "%" in part:
+                continue
+            normalized = os.path.normcase(os.path.abspath(os.path.expandvars(part))).rstrip("\\/")
+            if normalized and normalized not in entries:
+                entries.append(normalized)
+    return entries
 
 
 def services() -> list[ServiceEntry]:

@@ -294,7 +294,20 @@ class Remover:
             return False, str(exc)
         if proc.returncode != 0:
             return False, "schtasks 导出失败"
-        dest.write_bytes(proc.stdout)
+        # schtasks 输出为本地编码字节，声明却写 UTF-16，需按声明重编码后才是合法 XML。
+        # 仅在有 BOM 时按 UTF-16 解码：ASCII 内容按 UTF-16 解码不报错，只会得到乱码。
+        raw = proc.stdout
+        if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            text = raw.decode("utf-16", errors="replace")
+        else:
+            try:
+                text = raw.decode("mbcs", errors="replace")
+            except LookupError:
+                text = raw.decode("utf-8", errors="replace")
+        try:
+            dest.write_text(text, encoding="utf-16")
+        except OSError as exc:
+            return False, str(exc)
         return True, ""
 
     def _delete(self, finding: Finding, allow_permanent: bool = False) -> tuple[bool, str]:

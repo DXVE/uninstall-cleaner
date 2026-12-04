@@ -114,6 +114,49 @@ class ContainerScanTests(unittest.TestCase):
         self.assertEqual(findings[0].risk, Risk.LOW)
         self.assertIn("存在对应已安装程序", findings[0].reasons[0])
 
+    def test_container_with_installed_child_is_never_reported_whole(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="uc_test_") as base:
+            vendor = Path(base) / "Tencent"
+            installed = vendor / "Weixin"
+            installed.mkdir(parents=True)
+            (installed / "weixin.exe").write_text("x", encoding="utf-8")
+            (vendor / "QQNT").mkdir()
+            (vendor / "QQNT" / "qq.exe").write_text("x", encoding="utf-8")
+            scanner = Scanner(ScanOptions(keywords=["tencent"]))
+            scanner._index = _AppIndex(
+                [], [], [], [(paths.norm(str(installed)), InstalledApp("微信"))]
+            )
+            scanner._consider_dir(str(vendor), Category.INSTALL_DIR, expand_container=True)
+            findings = list(scanner._findings.values())
+        self.assertNotIn("Tencent", [item.name for item in findings])
+        for item in findings:
+            self.assertFalse(item.deletable and item.name == "Tencent")
+
+    def test_container_of_installed_apps_reports_nothing_deletable(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="uc_test_") as base:
+            vendor = Path(base) / "Vendor"
+            for name in ("AppOne", "AppTwo"):
+                child = vendor / name
+                child.mkdir(parents=True)
+                (child / "app.exe").write_text("x", encoding="utf-8")
+            scanner = Scanner(ScanOptions(keywords=["vendor"]))
+            scanner._index = _AppIndex(
+                [],
+                [],
+                [],
+                [
+                    (paths.norm(str(vendor / "AppOne")), InstalledApp("AppOne")),
+                    (paths.norm(str(vendor / "AppTwo")), InstalledApp("AppTwo")),
+                ],
+            )
+            scanner._consider_dir(str(vendor), Category.INSTALL_DIR, expand_container=True)
+            findings = list(scanner._findings.values())
+        # 容器内的已安装程序不可整体上报，各子项均为受保护状态
+        self.assertNotIn("Vendor", [item.name for item in findings])
+        for item in findings:
+            self.assertTrue(item.protected)
+            self.assertFalse(item.deletable)
+
 
 class KeywordScopeTests(unittest.TestCase):
     """关键词只比对扫描根之后的部分，避免扫描根名称污染结果。"""
@@ -216,6 +259,154 @@ class ProfileDirScanTests(unittest.TestCase):
         (self.home / ".local" / "share" / "app-c").mkdir(parents=True)
         names = [Path(item.location).name for item in self._scan(keywords=["uv", "app"])]
         self.assertEqual(names, ["app-c"])
+
+
+class PrivateDirTests(unittest.TestCase):
+    """凭据目录与用户配置目录在任何扫描位置都不可删。"""
+
+    def test_credential_dir_names_are_protected(self) -> None:
+        for path in (
+            r"C:\ProgramData\ssh",
+            r"D:\Users\Someone\.ssh",
+            r"Z:\家主机\.gnupg",
+            r"C:\Users\Someone\.aws",
+            r"C:\Users\Someone\.kube",
+        ):
+            self.assertIn("凭据", paths.protected_reason(path))
+
+    def test_credential_dir_inside_container_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="uc_cred_") as base:
+            home = Path(base) / "home"
+            secret = home / ".ssh"
+            secret.mkdir(parents=True)
+            (secret / "id_ed25519").write_text("x", encoding="utf-8")
+            scanner = Scanner(ScanOptions(keywords=["ssh"]))
+            scanner._index = _AppIndex([], [], [], [])
+            scanner._consider_dir(str(secret), Category.USER_DATA, expand_container=False)
+            self.assertEqual(list(scanner._findings.values()), [])
+
+    def test_user_profile_dir_is_protected(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="uc_profile_") as base:
+            home = Path(base) / "Someone"
+            home.mkdir()
+            (home / "NTUSER.DAT").write_text("x", encoding="utf-8")
+            self.assertIn("用户配置目录", paths.protected_reason(str(home)))
+            self.assertEqual(paths.protected_reason(str(home / "Documents")), "")
+
+
+class LiveVendorAndReferenceTests(unittest.TestCase):
+    """在用厂商的数据目录与系统引用位置不作为可删残留。"""
+
+    def _scan(self, path: str, keywords: list[str], index: _AppIndex) -> list[Finding]:
+        scanner = Scanner(ScanOptions(keywords=keywords))
+        scanner._index = index
+        scanner._consider_dir(path, Category.USER_DATA, expand_container=False)
+        return list(scanner._findings.values())
+
+    def test_sibling_data_dir_of_live_vendor_is_protected(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="uc_vendor_") as base:
+            vendor = Path(base) / "Tencent"
+            data = vendor / "xwechat"
+            data.mkdir(parents=True)
+            (data / "config.ini").write_text("x", encoding="utf-8")
+            index = _AppIndex(
+                [], [], [], [], {"tencent": InstalledApp("Tencent")}
+            )
+            findings = self._scan(str(data), ["tencent"], index)
+        self.assertEqual(len(findings), 1)
+        self.assertTrue(findings[0].protected)
+        self.assertIn("厂商", findings[0].protected_reason)
+
+    def test_path_reference_protects_directory_and_children(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="uc_ref_") as base:
+            npm = Path(base) / "npm"
+            modules = npm / "node_modules"
+            modules.mkdir(parents=True)
+            index = _AppIndex([], [], [], [], {}, [paths.norm(str(npm))])
+            findings = self._scan(str(modules), ["node"], index)
+        self.assertEqual(len(findings), 1)
+        self.assertTrue(findings[0].protected)
+        self.assertIn("引用", findings[0].protected_reason)
+
+    def test_live_command_name_is_protected(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="uc_cmd_") as base:
+            data = Path(base) / "opencode"
+            data.mkdir()
+            index = _AppIndex([], [], [], [], {}, [], [], {"opencode"})
+            findings = self._scan(str(data), ["opencode"], index)
+        self.assertEqual(len(findings), 1)
+        self.assertTrue(findings[0].protected)
+
+    def test_msi_registered_folder_belongs_to_installed_app(self) -> None:
+        app = InstalledApp("Node.js")
+        folder = paths.norm(r"Q:\Vendor\nodejs")
+        scanner = Scanner(ScanOptions(keywords=["nodejs"]))
+        with patch.object(registry, "msi_folders", return_value=[folder]):
+            index = scanner._build_index([app])
+        self.assertEqual([item[1].display_name for item in index.locations], ["Node.js"])
+
+
+class RegistryDepthTests(unittest.TestCase):
+    """注册表深层键可检索，已安装程序的键及其子树不上报。"""
+
+    def test_nested_key_is_reachable_when_parent_has_no_hit(self) -> None:
+        scanner = Scanner(ScanOptions(keywords=["depthprobe"]))
+        scanner._index = _AppIndex([], [], [], [])
+        with patch.object(registry, "SOFTWARE_ROOTS", [(Hive.HKCU, r"SOFTWARE")]), patch.object(
+            registry, "list_subkeys", side_effect=lambda hive, path: (
+                ["Vendor"] if path == r"SOFTWARE" else (["depthprobe"] if path == r"SOFTWARE\Vendor" else [])
+            )
+        ):
+            scanner._scan_registry()
+        names = [finding.name for finding in scanner._findings.values()]
+        self.assertEqual(names, ["depthprobe"])
+
+    def test_installed_key_subtree_is_not_reported(self) -> None:
+        scanner = Scanner(ScanOptions(keywords=["pycharm"]))
+        scanner._index = _AppIndex([], [("pycharm", InstalledApp("PyCharm"))], [], [])
+        with patch.object(registry, "SOFTWARE_ROOTS", [(Hive.HKLM, r"SOFTWARE")]), patch.object(
+            registry, "list_subkeys", side_effect=lambda hive, path: (
+                ["JetBrains"] if path == r"SOFTWARE" else (["PyCharm"] if path == r"SOFTWARE\JetBrains" else ["262.1"])
+            )
+        ):
+            scanner._scan_registry()
+        self.assertEqual(list(scanner._findings.values()), [])
+
+
+class TaskBackupEncodingTests(unittest.TestCase):
+    """计划任务备份须是合法 XML，可直接用于恢复。"""
+
+    @staticmethod
+    def _export(payload: bytes) -> str:
+        class Proc:
+            returncode = 0
+            stdout = payload
+
+        with tempfile.TemporaryDirectory(prefix="uc_task_") as base:
+            dest = Path(base) / "task.xml"
+            with patch("uninstall_cleaner.remover.subprocess.run", return_value=Proc()):
+                ok, message = Remover._export_task("demo", dest)
+            assert ok, message
+            return dest.read_bytes().decode("utf-16")
+
+    def test_local_encoded_output_is_rewritten_as_utf16(self) -> None:
+        payload = (
+            '<?xml version="1.0" encoding="UTF-16"?>\r\n<Task version="1.2">'
+            "<Description>中文任务</Description></Task>"
+        ).encode("mbcs", errors="replace")
+        text = self._export(payload)
+        self.assertIn("中文任务", text)
+        self.assertIn('encoding="UTF-16"', text)
+
+    def test_ascii_only_output_is_not_misread_as_utf16(self) -> None:
+        payload = b'<?xml version="1.0" encoding="UTF-16"?><Task><URI>abc</URI></Task>'
+        text = self._export(payload)
+        self.assertIn("<URI>abc</URI>", text)
+
+    def test_utf16_output_with_bom_is_kept(self) -> None:
+        payload = '<Task><Description>中文任务</Description></Task>'.encode("utf-16")
+        text = self._export(payload)
+        self.assertIn("中文任务", text)
 
 
 class InstallLocationTests(unittest.TestCase):
