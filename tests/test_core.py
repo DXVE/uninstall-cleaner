@@ -161,12 +161,12 @@ class KeywordScopeTests(unittest.TestCase):
     """关键词只比对扫描根之后的部分，避免扫描根名称污染结果。"""
 
     def test_scan_root_prefix_is_stripped_from_filesystem_path(self) -> None:
-        local = paths.env_path("LOCALAPPDATA")
-        if not local:
-            self.skipTest("LOCALAPPDATA is not set")
-        path = os.path.join(local, "Programs", "magpie")
-        # 更具体的根优先匹配，扫描范围是 %LOCALAPPDATA%\Programs 时只剩应用名
-        self.assertEqual(paths.strip_scan_prefix(path), "magpie")
+        with tempfile.TemporaryDirectory(prefix="uc_local_") as base:
+            path = os.path.join(base, "Programs", "magpie")
+            os.makedirs(path)
+            with patch.dict(os.environ, {"LOCALAPPDATA": base}):
+                # 更具体的根优先匹配，扫描范围是 %LOCALAPPDATA%\Programs 时只剩应用名
+                self.assertEqual(paths.strip_scan_prefix(path), "magpie")
 
     def test_scan_root_prefix_is_stripped_from_registry_path(self) -> None:
         self.assertEqual(
@@ -519,10 +519,14 @@ class TaskBackupEncodingTests(unittest.TestCase):
             return dest.read_bytes().decode("utf-16")
 
     def test_local_encoded_output_is_rewritten_as_utf16(self) -> None:
-        payload = (
+        xml = (
             '<?xml version="1.0" encoding="UTF-16"?>\r\n<Task version="1.2">'
             "<Description>中文任务</Description></Task>"
-        ).encode("mbcs", errors="replace")
+        )
+        try:
+            payload = xml.encode("mbcs")
+        except UnicodeEncodeError:
+            self.skipTest("当前 ANSI 代码页无法表示中文")
         text = self._export(payload)
         self.assertIn("中文任务", text)
         self.assertIn('encoding="UTF-16"', text)
