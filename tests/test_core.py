@@ -70,7 +70,7 @@ class ContainerScanTests(unittest.TestCase):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content, encoding="utf-8")
             scanner = Scanner(ScanOptions(keywords=keywords))
-            scanner._index = _AppIndex([], [], [], [])
+            scanner._index = _AppIndex([], [], [])
             scanner._consider_dir(str(vendor), Category.INSTALL_DIR, expand_container=True)
             return [Path(finding.location).name for finding in scanner._findings.values()]
 
@@ -106,7 +106,7 @@ class ContainerScanTests(unittest.TestCase):
             (vendor / "vendor.exe").write_text("x", encoding="utf-8")
             scanner = Scanner(ScanOptions(keywords=["appone"]))
             scanner._index = _AppIndex(
-                [], [], [], [(paths.norm(str(installed)), InstalledApp("AppOne"))]
+                [], [], [(paths.norm(str(installed)), InstalledApp("AppOne"))]
             )
             scanner._consider_dir(str(vendor), Category.INSTALL_DIR, expand_container=True)
             findings = list(scanner._findings.values())
@@ -124,7 +124,7 @@ class ContainerScanTests(unittest.TestCase):
             (vendor / "QQNT" / "qq.exe").write_text("x", encoding="utf-8")
             scanner = Scanner(ScanOptions(keywords=["tencent"]))
             scanner._index = _AppIndex(
-                [], [], [], [(paths.norm(str(installed)), InstalledApp("微信"))]
+                [], [], [(paths.norm(str(installed)), InstalledApp("微信"))]
             )
             scanner._consider_dir(str(vendor), Category.INSTALL_DIR, expand_container=True)
             findings = list(scanner._findings.values())
@@ -141,7 +141,6 @@ class ContainerScanTests(unittest.TestCase):
                 (child / "app.exe").write_text("x", encoding="utf-8")
             scanner = Scanner(ScanOptions(keywords=["vendor"]))
             scanner._index = _AppIndex(
-                [],
                 [],
                 [],
                 [
@@ -188,7 +187,7 @@ class KeywordScopeTests(unittest.TestCase):
             (root / "Alpha").mkdir(parents=True)
             (root / "Beta").mkdir()
             scanner = Scanner(ScanOptions(keywords=["users"]))
-            scanner._index = _AppIndex([], [], [], [])
+            scanner._index = _AppIndex([], [], [])
             with patch.object(paths, "scan_roots", return_value=[(str(root), Category.USER_DATA)]):
                 scanner._scan_directories()
             self.assertEqual(list(scanner._findings.values()), [])
@@ -206,7 +205,7 @@ class KeywordScopeTests(unittest.TestCase):
             root = Path(base)
             (root / "omp").mkdir()
             scanner = Scanner(ScanOptions(keywords=["omp"]))
-            scanner._index = _AppIndex([], [], [], [])
+            scanner._index = _AppIndex([], [], [])
             with patch.object(paths, "scan_roots", return_value=[(str(root), Category.USER_DATA)]):
                 scanner._scan_directories()
             self.assertEqual([item.name for item in scanner._findings.values()], ["omp"])
@@ -227,7 +226,7 @@ class ProfileDirScanTests(unittest.TestCase):
 
     def _scan(self, **options) -> list[Finding]:
         scanner = Scanner(ScanOptions(**options))
-        scanner._index = _AppIndex([], [], [], [])
+        scanner._index = _AppIndex([], [], [])
         with patch.object(paths, "scan_roots", return_value=[]), patch.object(
             paths, "drive_roots", return_value=[]
         ):
@@ -281,7 +280,7 @@ class PrivateDirTests(unittest.TestCase):
             secret.mkdir(parents=True)
             (secret / "id_ed25519").write_text("x", encoding="utf-8")
             scanner = Scanner(ScanOptions(keywords=["ssh"]))
-            scanner._index = _AppIndex([], [], [], [])
+            scanner._index = _AppIndex([], [], [])
             scanner._consider_dir(str(secret), Category.USER_DATA, expand_container=False)
             self.assertEqual(list(scanner._findings.values()), [])
 
@@ -310,19 +309,35 @@ class LiveVendorAndReferenceTests(unittest.TestCase):
             data.mkdir(parents=True)
             (data / "config.ini").write_text("x", encoding="utf-8")
             index = _AppIndex(
-                [], [], [], [], {"tencent": InstalledApp("Tencent")}
+                [], [], [], {"tencent": InstalledApp("Tencent")}
             )
             findings = self._scan(str(data), ["tencent"], index)
         self.assertEqual(len(findings), 1)
         self.assertTrue(findings[0].protected)
         self.assertIn("厂商", findings[0].protected_reason)
 
+    def test_vendor_key_matching_install_dir_alias_counts_as_live(self) -> None:
+        # 微信的卸载键名是 Weixin，显示名是“微信”，只能靠安装目录对上厂商键
+        apps = [
+            InstalledApp(
+                display_name="微信",
+                install_location=r"Q:\Vendor\Weixin",
+                publisher="Tencent",
+            )
+        ]
+        tree = {r"SOFTWARE": ["Tencent"], r"SOFTWARE\Tencent": ["Weixin"]}
+        with patch.object(registry, "SOFTWARE_ROOTS", [(Hive.HKCU, r"SOFTWARE")]), patch.object(
+            registry, "list_subkeys", side_effect=lambda hive, path: tree.get(path, [])
+        ):
+            vendors = Scanner._live_vendors(apps)
+        self.assertIn("tencent", vendors)
+
     def test_path_reference_protects_directory_and_children(self) -> None:
         with tempfile.TemporaryDirectory(prefix="uc_ref_") as base:
             npm = Path(base) / "npm"
             modules = npm / "node_modules"
             modules.mkdir(parents=True)
-            index = _AppIndex([], [], [], [], {}, [paths.norm(str(npm))])
+            index = _AppIndex([], [], [], {}, [paths.norm(str(npm))])
             findings = self._scan(str(modules), ["node"], index)
         self.assertEqual(len(findings), 1)
         self.assertTrue(findings[0].protected)
@@ -332,10 +347,36 @@ class LiveVendorAndReferenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="uc_cmd_") as base:
             data = Path(base) / "opencode"
             data.mkdir()
-            index = _AppIndex([], [], [], [], {}, [], [], {"opencode"})
+            index = _AppIndex([], [], [], {}, [], [], {"opencode"})
             findings = self._scan(str(data), ["opencode"], index)
         self.assertEqual(len(findings), 1)
         self.assertTrue(findings[0].protected)
+
+    def test_content_under_live_tool_directory_is_protected(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="uc_tool_") as base:
+            cache = Path(base) / "npm-cache"
+            module = cache / "node_modules" / "leftover"
+            module.mkdir(parents=True)
+            index = _AppIndex([], [], [], {}, [], [], {"npm"})
+            scanner = Scanner(ScanOptions(keywords=["leftover"]))
+            scanner._index = index
+            scanner._consider_dir(str(module), Category.USER_DATA, expand_container=False)
+            self.assertEqual(len(scanner._findings), 1)
+            self.assertTrue(next(iter(scanner._findings.values())).protected)
+
+    def test_content_under_installed_app_directory_is_protected(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="uc_owned_") as base:
+            installed = Path(base) / "AndroidStudio2026.2.1"
+            style = installed / "codestyles"
+            style.mkdir(parents=True)
+            index = _AppIndex(
+                [], [("androidstudio2026 2 1", InstalledApp("Android Studio"))], []
+            )
+            scanner = Scanner(ScanOptions(keywords=["codestyles"]))
+            scanner._index = index
+            scanner._consider_dir(str(style), Category.USER_DATA, expand_container=False)
+            self.assertEqual(len(scanner._findings), 1)
+            self.assertTrue(next(iter(scanner._findings.values())).protected)
 
     def test_msi_registered_folder_belongs_to_installed_app(self) -> None:
         app = InstalledApp("Node.js")
@@ -346,24 +387,112 @@ class LiveVendorAndReferenceTests(unittest.TestCase):
         self.assertEqual([item[1].display_name for item in index.locations], ["Node.js"])
 
 
+class AttributionTests(unittest.TestCase):
+    """归属判定不得因通用目录名或发布者名把在用程序的范围扩大到整棵子树。"""
+
+    def test_generic_directory_name_does_not_belong_to_installed_app(self) -> None:
+        scanner = Scanner(ScanOptions(keywords=["x"]))
+        scanner._index = _AppIndex(
+            [], [("kimi code", InstalledApp("Kimi Code")), ("visual studio code", InstalledApp("VS Code"))], []
+        )
+        # 只认完整词与首词：install、data、code 不能反过来吞并程序名
+        for probe in ("install", "uninstall", "data", "code", "zcode"):
+            self.assertIsNone(scanner._match_app(probe))
+        self.assertEqual(scanner._match_app("kimi code").display_name, "Kimi Code")
+        self.assertEqual(scanner._match_app("Visual Studio Code").display_name, "VS Code")
+
+    def test_first_word_of_program_name_belongs_to_it(self) -> None:
+        scanner = Scanner(ScanOptions(keywords=["x"]))
+        scanner._index = _AppIndex([], [("android studio", InstalledApp("Android Studio"))], [])
+        self.assertEqual(scanner._match_app("android").display_name, "Android Studio")
+
+    def test_publisher_name_is_not_attribution(self) -> None:
+        app = InstalledApp("Android Studio", publisher="Google LLC")
+        scanner = Scanner(ScanOptions(keywords=["x"]))
+        scanner._index = _AppIndex([], [], [])
+        self.assertIsNone(scanner._match_app("google"))
+        self.assertIsNone(scanner._match_app("google llc"))
+
+    def test_deploy_directory_alias_is_not_registered(self) -> None:
+        app = InstalledApp("FreeFileSync", install_location=r"Q:\Vendor\FreeFileSync")
+        with patch.object(registry, "msi_folders", return_value=[]), patch.object(
+            registry, "path_entries", return_value=[]
+        ):
+            names = [name for name, _ in Scanner(ScanOptions())._build_index([app]).names]
+        self.assertIn("freefilesync", names)
+        self.assertNotIn("uninstall", names)
+
+    def test_path_commands_come_from_path_entries_only(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="uc_cmd_") as base:
+            root = Path(base)
+            (root / "app.exe").write_text("x", encoding="utf-8")
+            (root / "docs.md").write_text("x", encoding="utf-8")
+            commands = Scanner._path_commands([str(root)])
+        self.assertEqual(commands, {"app"})
+
+
+class DeepDirectoryTests(unittest.TestCase):
+    """卸载后的安装目录常已无主程序，命中名称在更深层时也要上报。"""
+
+    def _scan(self, root: Path, keyword: str, category: Category = Category.INSTALL_DIR) -> list[Finding]:
+        scanner = Scanner(ScanOptions(keywords=[keyword]))
+        scanner._index = _AppIndex([], [], [])
+        with patch.object(paths, "scan_roots", return_value=[(str(root), category)]):
+            scanner._scan_directories()
+        return list(scanner._findings.values())
+
+    def test_hit_two_levels_below_root_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="uc_deep_") as base:
+            root = Path(base)
+            (root / "Vendor" / "Dispatch" / "queue").mkdir(parents=True)
+            findings = self._scan(root, "dispatch")
+        self.assertEqual([Path(item.location).name for item in findings], ["Dispatch"])
+
+    def test_hit_below_app_directory_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="uc_deep_") as base:
+            root = Path(base)
+            app_dir = root / "Product"
+            (app_dir / "widget_cache").mkdir(parents=True)
+            (app_dir / "product.exe").write_text("x", encoding="utf-8")
+            findings = self._scan(root, "widget")
+        self.assertEqual([Path(item.location).name for item in findings], ["widget_cache"])
+
+    def test_user_data_is_not_descended(self) -> None:
+        # 用户数据目录下多是工具可重建的缓存，逐层下钻会大量误报
+        with tempfile.TemporaryDirectory(prefix="uc_deep_") as base:
+            root = Path(base)
+            (root / "Vendor" / "Dispatch" / "queue").mkdir(parents=True)
+            findings = self._scan(root, "dispatch", Category.USER_DATA)
+        self.assertEqual(findings, [])
+
+
 class RegistryDepthTests(unittest.TestCase):
     """注册表深层键可检索，已安装程序的键及其子树不上报。"""
 
-    def test_nested_key_is_reachable_when_parent_has_no_hit(self) -> None:
-        scanner = Scanner(ScanOptions(keywords=["depthprobe"]))
-        scanner._index = _AppIndex([], [], [], [])
+    def _scan_depth(self, keywords: list[str]) -> list[str]:
+        tree = {
+            r"SOFTWARE": ["Vendor"],
+            r"SOFTWARE\Vendor": ["Product"],
+            r"SOFTWARE\Vendor\Product": ["DeepProbe"],
+            r"SOFTWARE\Vendor\Product\DeepProbe": ["DeeperProbe"],
+        }
+        scanner = Scanner(ScanOptions(keywords=keywords))
+        scanner._index = _AppIndex([], [], [])
         with patch.object(registry, "SOFTWARE_ROOTS", [(Hive.HKCU, r"SOFTWARE")]), patch.object(
-            registry, "list_subkeys", side_effect=lambda hive, path: (
-                ["Vendor"] if path == r"SOFTWARE" else (["depthprobe"] if path == r"SOFTWARE\Vendor" else [])
-            )
+            registry, "list_subkeys", side_effect=lambda hive, path: tree.get(path, [])
         ):
             scanner._scan_registry()
-        names = [finding.name for finding in scanner._findings.values()]
-        self.assertEqual(names, ["depthprobe"])
+        return [finding.name for finding in scanner._findings.values()]
+
+    def test_key_at_fourth_level_is_reachable(self) -> None:
+        self.assertEqual(self._scan_depth(["deeperprobe"]), ["DeeperProbe"])
+
+    def test_nested_key_is_reachable_when_parent_has_no_hit(self) -> None:
+        self.assertEqual(self._scan_depth(["deepprobe"]), ["DeepProbe"])
 
     def test_installed_key_subtree_is_not_reported(self) -> None:
         scanner = Scanner(ScanOptions(keywords=["pycharm"]))
-        scanner._index = _AppIndex([], [("pycharm", InstalledApp("PyCharm"))], [], [])
+        scanner._index = _AppIndex([], [("pycharm", InstalledApp("PyCharm"))], [])
         with patch.object(registry, "SOFTWARE_ROOTS", [(Hive.HKLM, r"SOFTWARE")]), patch.object(
             registry, "list_subkeys", side_effect=lambda hive, path: (
                 ["JetBrains"] if path == r"SOFTWARE" else (["PyCharm"] if path == r"SOFTWARE\JetBrains" else ["262.1"])

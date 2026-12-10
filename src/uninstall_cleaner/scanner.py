@@ -30,6 +30,25 @@ GUID_RE = re.compile(
     re.IGNORECASE,
 )
 
+# 部署与维护目录名：安装位置或卸载器所在目录，不作为程序归属依据
+DEPLOY_DIR_WORDS = (
+    "unins",
+    "uninstall",
+    "setup",
+    "install",
+    "msiexec",
+    "update",
+    "updater",
+    "crash",
+    "helper",
+)
+
+# 注册表子键最大检索深度：从 SOFTWARE 根算起
+MAX_REG_DEPTH = 5
+
+# 目录下钻最大层数：从扫描根下的一级目录算起
+MAX_SCAN_DEPTH = 3
+
 # 应用内部子目录名：只承载主程序组件，不单独作为残留项上报
 GENERIC_CHILD_DIRS = {
     "bin",
@@ -57,11 +76,27 @@ def normalize_name(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def _deploy_dir(normalized: str) -> bool:
+    """安装器与卸载器所在目录名，不作为程序归属或主程序名。"""
+    return any(word in normalized for word in DEPLOY_DIR_WORDS)
+
+
+def _ancestors(location: str) -> list[str]:
+    """由深到浅列出祖先目录，止于磁盘根。"""
+    result: list[str] = []
+    current = os.path.normpath(location)
+    while True:
+        parent = os.path.dirname(current)
+        if not parent or parent == current:
+            return result
+        result.append(parent)
+        current = parent
+
+
 @dataclass
 class _AppIndex:
     apps: list[InstalledApp]
     names: list[tuple[str, InstalledApp]]
-    publishers: list[tuple[str, InstalledApp]]
     locations: list[tuple[str, InstalledApp]]
     # 仍在使用中的厂商：注册表厂商键下仍有程序在装，其数据目录不整体上报
     live_vendors: dict[str, InstalledApp] = field(default_factory=dict)
@@ -148,7 +183,6 @@ class Scanner:
 
     def _build_index(self, apps: list[InstalledApp]) -> _AppIndex:
         names: list[tuple[str, InstalledApp]] = []
-        publishers: list[tuple[str, InstalledApp]] = []
         locations: list[tuple[str, InstalledApp]] = []
         broad_roots = {paths.norm(path) for path, _ in paths.scan_roots()} | set(
             paths.critical_roots()
@@ -157,71 +191,61 @@ class Scanner:
             name = normalize_name(app.display_name)
             if len(name) >= 2:
                 names.append((name, app))
-            publisher = normalize_name(app.publisher)
-            if len(publisher) >= 3:
-                publishers.append((publisher, app))
             for location in self._app_locations(app):
                 if _broad_install_location(location, broad_roots):
                     continue
                 locations.append((location, app))
                 alias = normalize_name(os.path.basename(location))
-                if len(alias) >= 4 and alias not in GENERIC_CHILD_DIRS:
+                if len(alias) >= 4 and alias not in GENERIC_CHILD_DIRS and not _deploy_dir(alias):
                     names.append((alias, app))
         locations.extend(self._msi_locations(apps, broad_roots))
         references = registry.msi_folders() + registry.path_entries()
         return _AppIndex(
             apps,
             names,
-            publishers,
             locations,
             self._live_vendors(apps),
             references,
             self._app_stems(apps),
-            self._path_commands(references),
+            self._path_commands(registry.path_entries()),
         )
 
     @staticmethod
-    def _path_commands(references: list[str]) -> set[str]:
-        """PATH 目录中的命令名：其同名数据目录属于在用工具。"""
+    def _path_commands(entries: list[str]) -> set[str]:
+        """PATH 目录中的可执行命令名：其同名数据目录属于在用工具。"""
         commands: set[str] = set()
-        for ref in references:
+        for entry in entries:
             try:
-                entries = list(os.scandir(ref))
+                files = list(os.scandir(entry))
             except (OSError, PermissionError):
                 continue
-            for entry in entries:
+            for file in files:
                 try:
-                    if not entry.is_file(follow_symlinks=False):
+                    if not file.is_file(follow_symlinks=False):
                         continue
                 except OSError:
                     continue
-                stem = normalize_name(os.path.splitext(entry.name)[0])
-                if len(stem) >= 3:
-                    commands.add(stem)
+                stem = os.path.splitext(file.name)[1].lower()
+                if stem not in registry.EXE_EXTENSIONS:
+                    continue
+                normalized = normalize_name(os.path.splitext(file.name)[0])
+                if len(normalized) >= 3:
+                    commands.add(normalized)
         return commands
+
     @staticmethod
     def _app_stems(apps: list[InstalledApp]) -> list[tuple[str, InstalledApp]]:
         """主程序文件名：仅用于点目录归属（`.vscode` 对应 Code.exe）。"""
-        skip = (
-            "unins",
-            "uninstall",
-            "setup",
-            "install",
-            "msiexec",
-            "update",
-            "updater",
-            "crash",
-            "helper",
-        )
         stems: list[tuple[str, InstalledApp]] = []
         for app in apps:
-            target, _ = registry.resolve_command(app.display_icon)
-            if not target:
+            raw = (app.display_icon or "").strip().strip('"')
+            # 图标值常带 ",0" 索引且未加引号，split_command 会把它截在小数点处
+            raw = re.sub(r",-?\d+$", "", raw).strip().strip('"')
+            target, _ = registry.resolve_command(raw)
+            if not target or not os.path.isabs(target) or not os.path.splitext(target)[1]:
                 continue
             normalized = normalize_name(os.path.splitext(os.path.basename(target))[0])
-            if len(normalized) < 4 or normalized in GENERIC_CHILD_DIRS:
-                continue
-            if any(word in normalized for word in skip):
+            if len(normalized) < 4 or normalized in GENERIC_CHILD_DIRS or _deploy_dir(normalized):
                 continue
             stems.append((normalized, app))
         return stems
@@ -256,9 +280,32 @@ class Scanner:
     def _live_vendors(apps: list[InstalledApp]) -> dict[str, InstalledApp]:
         """注册表厂商键下仍有已安装程序的厂商名：该厂商的数据目录不整体上报。
 
-        微信的数据目录名为 xwechat、QQ 的为 QQNT，与安装目录不同名，只能靠厂商键归属。
+        微信的数据目录名为 xwechat、QQ 的为 QQNT，与安装目录不同名；
+        厂商键名既可能对上显示名（QQ），也可能只对上安装目录（Weixin），两者都要认。
         """
         names = {normalize_name(app.display_name) for app in apps}
+        for app in apps:
+            for location in Scanner._app_locations(app):
+                alias = normalize_name(os.path.basename(location.rstrip("\\/")))
+                if len(alias) >= 3:
+                    names.add(alias)
+
+        def owns(child: str) -> bool:
+            key = normalize_name(child)
+            if not key:
+                return False
+            if key in names:
+                return True
+            if len(key) < 4:
+                return False
+            # 子键常只写产品名（PyCharm），安装目录常带版本（pycharm 2026 2 1）
+            for name in names:
+                if name.split(" ", 1)[0] == key:
+                    return True
+                if name.startswith(key + " ") and name[len(key) + 1:][:1].isdigit():
+                    return True
+            return False
+
         vendors: dict[str, InstalledApp] = {}
         for hive, base in registry.SOFTWARE_ROOTS:
             for vendor in registry.list_subkeys(hive, base):
@@ -266,7 +313,7 @@ class Scanner:
                 if not key or key in vendors or vendor.lower() in paths.SYSTEM_REG_KEYS:
                     continue
                 for child in registry.list_subkeys(hive, f"{base}\\{vendor}"):
-                    if normalize_name(child) in names:
+                    if owns(child):
                         vendors[key] = InstalledApp(vendor)
                         break
         return vendors
@@ -298,28 +345,79 @@ class Scanner:
             for location, app in self._index.locations:
                 if normalized_path == location or normalized_path.startswith(location + os.sep):
                     return app
-        if len(candidate) >= 2:
+        if candidate:
             for app_name, app in self._index.names:
                 if candidate == app_name:
                     return app
-                if len(candidate) >= 4 and (candidate in app_name or app_name in candidate):
+        if len(candidate) >= 3:
+            padded = f" {candidate} "
+            for app_name, app in self._index.names:
+                # 只认目录名包含完整程序名：code、install 这类通用词不能反过来吞并程序名
+                if len(app_name) >= 3 and f" {app_name} " in padded:
                     return app
-            for publisher, app in self._index.publishers:
-                if candidate == publisher or (len(candidate) >= 4 and candidate in publisher):
+                # 程序名首词即目录名（android 对应 Android Studio、pycharm 对应 PyCharm 2026.2.1）
+                if app_name.split(" ", 1)[0] == candidate:
                     return app
+                # 多词目录名可以只对应程序名的一段（Visual Studio Code 与 Microsoft Visual Studio Code）
+                if len(candidate.split()) >= 2 and len(app_name) >= 3 and f" {candidate} " in f" {app_name} ":
+                    return app
+            stripped = candidate.replace(" ", "")
+            for app_name, app in self._index.names:
+                # 程序名与目录名首尾相接（@zcodedesktop-updater）
+                joined = app_name.replace(" ", "")
+                if len(joined) >= 5 and (stripped.startswith(joined) or stripped.endswith(joined)):
+                    return app
+                # 程序名首词加版本号（PyCharm2026.2 对应 PyCharm 2026.2.3）
+                head = app_name.split(" ", 1)[0]
+                if len(head) >= 4 and stripped.startswith(head):
+                    rest = stripped[len(head):]
+                    if rest and rest[0].isdigit():
+                        return app
         if name.startswith("."):
             # 点目录常以主程序名命名（.vscode 对应 Code.exe）；宁可漏报也不误删
             stripped = candidate.replace(" ", "")
             for stem, app in self._index.stems:
                 if stem in stripped:
                     return app
+        # 目录名与主程序文件名完全相等（Code 对应 Code.exe）；不做子串匹配，避免 code 命中 zcode
+        joined = candidate.replace(" ", "")
+        for stem, app in self._index.stems:
+            if stem.replace(" ", "") == joined:
+                return app
         return None
 
     def _is_live_command(self, name: str) -> bool:
-        """该名称是否为 PATH 上仍可执行的命令：其同名数据目录属于在用工具。"""
+        """该名称是否属于 PATH 上仍可执行的命令：其同名数据目录属于在用工具。
+
+        `npm-cache` 这类命令名加后缀的目录按首段归属，避免把工具链缓存当残留。
+        """
         if not self._index.commands:
             return False
-        return normalize_name(name).replace(" ", "") in self._index.commands
+        normalized = normalize_name(name)
+        if not normalized:
+            return False
+        if normalized.replace(" ", "") in self._index.commands:
+            return True
+        return normalized.split(" ")[0] in self._index.commands
+
+    def _enclosing_live_tool(self, path: str) -> str:
+        """目录若位于在用工具的数据目录之内，返回该工具名。"""
+        for part in _ancestors(path):
+            name = os.path.basename(part).strip(".")
+            if name and self._is_live_command(name):
+                return name
+        return ""
+
+    def _owned_by_ancestor(self, path: str) -> InstalledApp | None:
+        """目录的某一级祖先属于已安装程序时返回该程序。"""
+        for part in _ancestors(path):
+            name = os.path.basename(part)
+            if not name:
+                continue
+            app = self._match_app(name, part)
+            if app is not None:
+                return app
+        return None
 
     def _keyword_hits(self, *texts: str) -> list[str]:
         if not self.keywords:
@@ -428,26 +526,64 @@ class Scanner:
                 continue
             self._consider_dir(entry.path, category, expand_container=True)
 
-    def _consider_dir(self, path: str, category: Category, expand_container: bool) -> bool:
-        """判定单个目录，返回是否已上报。"""
+    def _consider_dir(
+        self,
+        path: str,
+        category: Category,
+        expand_container: bool,
+        depth: int = 0,
+        convert_container: bool = True,
+    ) -> bool:
+        """判定单个目录，返回是否已上报。
+
+        expand_container 决定本层是否继续展开；convert_container 只允许容器分支继续递归，
+        逐层下钻分支不传递，避免把普通目录当作容器一路展开。
+        """
         if paths.is_private_dir(path):
             return False
         name = os.path.basename(path.rstrip("\\/"))
         hits = self._keyword_hits(name, paths.strip_scan_prefix(path))
         app = self._match_app(name, path)
-        guard = paths.protected_reason(path)
+        # 位于在用工具目录之下的内容（npm-cache 下的 node_modules）随该工具一起保护
+        tool = "" if app else self._enclosing_live_tool(path)
+        guard = paths.protected_reason(path) or (f"位于在用工具目录之下：{tool}" if tool else "")
+        owner_app = None if (app or guard) else self._owned_by_ancestor(path)
+        if owner_app is not None:
+            guard = f"位于已安装程序目录之下：{owner_app.display_name}"
         container = expand_container and app is None and not guard and self._is_container(path)
         owner = None if (app or guard) else self._owner_under(path)
         if container or (owner is not None and expand_container):
             # 容器或含已安装程序子目录的目录只按子目录判定，整条上报会卷入在用软件
             reported = False
+            deeper = convert_container and depth < MAX_SCAN_DEPTH
             for child, _ in paths.iter_child_dirs(path, max_depth=1):
-                reported = self._consider_dir(child, category, expand_container=False) or reported
+                reported = (
+                    self._consider_dir(child, category, expand_container=deeper, depth=depth + 1)
+                    or reported
+                )
             if reported:
                 return True
             if container:
                 return False
         if not hits:
+            # 卸载后的安装目录常已无主程序，容器判断不成立；只在安装目录内按层下钻，
+            # 用户数据目录下多是工具可重建的缓存，逐层下钻会大量误报
+            if (
+                depth < MAX_SCAN_DEPTH
+                and expand_container
+                and convert_container
+                and category == Category.INSTALL_DIR
+                and app is None
+                and not guard
+            ):
+                for child, _ in paths.iter_child_dirs(path, max_depth=1):
+                    if os.path.basename(child).lower() in GENERIC_CHILD_DIRS:
+                        continue
+                    if paths.is_private_dir(child) or paths.protected_reason(child):
+                        continue
+                    self._consider_dir(
+                        child, category, expand_container=True, depth=depth + 1, convert_container=False
+                    )
             return False
         reasons: list[str] = []
         if app:
@@ -595,7 +731,7 @@ class Scanner:
                 key = name.lower()
                 if key in paths.SYSTEM_REG_KEYS:
                     continue
-                self._walk_reg_key(hive, base, name, depth=1, max_depth=3)
+                self._walk_reg_key(hive, base, name, depth=1, max_depth=MAX_REG_DEPTH)
 
     def _walk_reg_key(self, hive: Hive, base: str, name: str, depth: int, max_depth: int) -> None:
         if self.cancelled:
